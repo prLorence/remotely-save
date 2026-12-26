@@ -1,4 +1,3 @@
-import throttle from "lodash/throttle";
 import { createElement, FileText, RefreshCcw, RotateCcw } from "lucide";
 import {
   type App,
@@ -11,6 +10,7 @@ import {
   Plugin,
   Setting,
   setIcon,
+  type TAbstractFile,
   TFolder,
 } from "obsidian";
 import type {
@@ -69,6 +69,7 @@ import { MOBILE_TRANSFER_BYTE_BUDGET } from "./sync/constants";
 import { runSync } from "./sync/engine";
 import { errorMessage } from "./sync/errors";
 import { approvalOf } from "./sync/plan";
+import { applySkipRules } from "./sync/skip";
 import type {
   AbortReason,
   ApprovedMissing,
@@ -79,6 +80,7 @@ import type {
   SyncPlan,
   SyncResult,
 } from "./sync/types";
+import { SyncOnSave } from "./syncOnSave";
 import { progressOf, type RunningSync } from "./syncProgress";
 import { SyncProgressModal } from "./syncProgressModal";
 
@@ -144,7 +146,6 @@ export default class RemotelySavePlugin extends Plugin {
   settings!: RemotelySavePluginSettings;
   db!: InternalDBs;
   private running?: RunningSync;
-  hasPendingSyncOnSave!: boolean;
   statusBarElement!: HTMLSpanElement;
   currLogLevel!: string;
   syncRibbon?: HTMLElement;
@@ -166,8 +167,25 @@ export default class RemotelySavePlugin extends Plugin {
   /** Secrets the load could not move to the keychain, until reported. */
   private secretMigrationFailures: SecretMigrationFailure[] = [];
   private syncVaultId?: string;
-  /** When the last successful sync started. What was saved after that may not be in it. */
-  private lastOkSyncStartedMs?: number;
+  private initRunTimeoutID?: number;
+  private unloaded = false;
+  private syncOnSave = new SyncOnSave({
+    getDelayMs: () => this.settings?.syncOnSaveAfterMilliseconds ?? -1,
+    isSyncing: () => this.isSyncing,
+    isSkippedPath: (path, size) => this.isSkippedPath(path, size),
+    pathExists: (path) => {
+      const getFile = this.app.vault.getAbstractFileByPath;
+      return (
+        typeof getFile !== "function" ||
+        getFile.call(this.app.vault, path) !== null
+      );
+    },
+    triggerSync: () => {
+      void this.syncRun("auto_sync_on_save");
+    },
+    setTimer: (fn, ms) => window.setTimeout(fn, ms),
+    clearTimer: (id) => window.clearTimeout(id),
+  });
 
   get isSyncing() {
     return this.running !== undefined;
@@ -283,7 +301,7 @@ export default class RemotelySavePlugin extends Plugin {
       }
       result = await runSync(
         {
-          local,
+          local: this.syncOnSave.wrapLocalStore(local),
           remote,
           history: this.syncHistory,
           clock: { now: () => Date.now() },
@@ -356,7 +374,7 @@ export default class RemotelySavePlugin extends Plugin {
       }
       this.running = undefined;
       if (running.stopping) {
-        this.hasPendingSyncOnSave = false; // or the next sync would start at once
+        this.syncOnSave.onSyncStopped(); // or the next sync would start at once
       }
       hideProgress?.();
       letScreenSleep?.();
@@ -374,6 +392,7 @@ export default class RemotelySavePlugin extends Plugin {
         console.error(e);
       }
     }
+    this.syncOnSave.onSyncResult(result, running.stopping);
     await this.reportSyncResult(triggerSource, result, notice, opts.mode);
     this.syncEvent?.trigger("SYNC_DONE");
   }
@@ -496,7 +515,6 @@ export default class RemotelySavePlugin extends Plugin {
     if (result?.status !== "dry_run" && !stoppedByUser) {
       if (result?.status === "ok") {
         const ts = Date.now();
-        this.lastOkSyncStartedMs = ts - result.durationMs;
         await upsertLastSuccessSyncTimeByVault(this.db, this.vaultRandomID, ts);
         this.updateLastSyncMsg(ts, null);
       } else if (result?.status !== "rejected_already_running") {
@@ -646,8 +664,6 @@ export default class RemotelySavePlugin extends Plugin {
     addIcon(iconNameSyncWait, iconSvgSyncWait);
     addIcon(iconNameSyncRunning, iconSvgSyncRunning);
     addIcon(iconNameLogs, iconSvgLogs);
-
-    this.hasPendingSyncOnSave = false;
 
     this.syncEvent = new Events();
 
@@ -824,8 +840,18 @@ export default class RemotelySavePlugin extends Plugin {
     );
   }
 
+  private clearInitRunTimeout() {
+    if (this.initRunTimeoutID !== undefined) {
+      window.clearTimeout(this.initRunTimeoutID);
+      this.initRunTimeoutID = undefined;
+    }
+  }
+
   async onunload() {
     console.info(`unloading plugin ${this.manifest.id}`);
+    this.unloaded = true;
+    this.clearInitRunTimeout();
+    this.syncOnSave.dispose();
     this.running?.stop(); // an update loads a new copy, which does not know of this sync
     this.syncRibbon = undefined;
     if (this.appContainerObserver !== undefined) {
@@ -1025,104 +1051,127 @@ export default class RemotelySavePlugin extends Plugin {
   }
 
   enableInitSyncIfSet() {
+    this.clearInitRunTimeout();
     if (
       this.settings.initRunAfterMilliseconds !== undefined &&
       this.settings.initRunAfterMilliseconds !== null &&
       this.settings.initRunAfterMilliseconds > 0
     ) {
       this.app.workspace.onLayoutReady(() => {
-        window.setTimeout(() => {
-          this.syncRun("auto_once_init");
+        if (this.unloaded) {
+          return;
+        }
+        this.clearInitRunTimeout();
+        this.initRunTimeoutID = window.setTimeout(() => {
+          this.initRunTimeoutID = undefined;
+          if (!this.unloaded) {
+            this.syncRun("auto_once_init");
+          }
         }, this.settings.initRunAfterMilliseconds);
       });
     }
   }
 
-  async _checkCurrFileModified(caller: "SYNC" | "FILE_CHANGES") {
-    console.debug(`inside checkCurrFileModified`);
-    const currentFile = this.app.workspace.getActiveFile();
+  private isSkippedPath(path: string, size = 0): boolean {
+    return (
+      applySkipRules({
+        settings: toEngineSettings(this.settings),
+        configDir: this.app.vault.configDir,
+        pluginId: this.manifest.id,
+        local: { files: [{ key: path, size, mtimeMs: 1 }], folders: [] },
+        remote: {
+          files: [],
+          folderMarkers: [],
+          skippedRaw: [],
+          duplicates: [],
+        },
+        base: [],
+      }).local.length === 0
+    );
+  }
 
-    if (currentFile) {
-      console.debug(`we have currentFile=${currentFile.path}`);
-      // get the last modified time of the current file
-      // if it has modified after lastSuccessSync
-      // then schedule a run for syncOnSaveAfterMilliseconds after it was modified
-      const lastModified = currentFile.stat.mtime;
-      const lastSuccessSyncMillis = await getLastSuccessSyncTimeByVault(
-        this.db,
-        this.vaultRandomID
-      );
-
-      console.debug(
-        `lastModified=${lastModified}, lastSuccessSyncMillis=${lastSuccessSyncMillis}`
-      );
-
-      if (
-        caller === "SYNC" ||
-        (caller === "FILE_CHANGES" &&
-          lastModified >
-            (this.lastOkSyncStartedMs ?? lastSuccessSyncMillis ?? 1))
-      ) {
-        console.debug(
-          `so modified since the last sync, or it's called while syncing before`
-        );
-        console.debug(
-          `caller=${caller}, isSyncing=${this.isSyncing}, hasPendingSyncOnSave=${this.hasPendingSyncOnSave}`
-        );
-        if (this.isSyncing) {
-          this.hasPendingSyncOnSave = true;
-          // wait for next event
-          return;
-        } else {
-          if (this.hasPendingSyncOnSave || caller === "FILE_CHANGES") {
-            this.hasPendingSyncOnSave = false;
-            await this.syncRun("auto_sync_on_save");
-          }
-          return;
-        }
-      }
-    } else {
-      console.debug(`no currentFile here`);
-    }
+  private isFolderFile(file: TAbstractFile): boolean {
+    return (
+      file instanceof TFolder ||
+      Array.isArray((file as Partial<TFolder>).children)
+    );
   }
 
   _syncOnSaveEvent1 = () => {
-    this._checkCurrFileModified("SYNC");
+    this.syncOnSave.onSyncDone();
   };
 
-  _syncOnSaveEvent2 = throttle(
-    async () => {
-      await this._checkCurrFileModified("FILE_CHANGES");
-    },
-    1000 * 3,
-    {
-      leading: false,
-      trailing: true,
+  private _onVaultCreate = (...args: unknown[]) => {
+    const file = args[0] as TAbstractFile;
+    if (!this.isFolderFile(file)) {
+      this.syncOnSave.onFileChange(
+        file.path,
+        "create",
+        (file as { stat?: { size?: number; mtime?: number } }).stat
+      );
     }
-  );
+  };
+
+  private _onVaultModify = (...args: unknown[]) => {
+    const file = args[0] as TAbstractFile;
+    if (!this.isFolderFile(file)) {
+      this.syncOnSave.onFileChange(
+        file.path,
+        "modify",
+        (file as { stat?: { size?: number; mtime?: number } }).stat
+      );
+    }
+  };
+
+  private _onVaultDelete = (...args: unknown[]) => {
+    const file = args[0] as TAbstractFile;
+    if (!this.isFolderFile(file)) {
+      this.syncOnSave.onFileChange(file.path, "delete");
+    }
+  };
+
+  private _onVaultRename = (...args: unknown[]) => {
+    const file = args[0] as TAbstractFile;
+    if (!this.isFolderFile(file)) {
+      this.syncOnSave.onRename(
+        file.path,
+        args[1] as string,
+        (file as { stat?: { size?: number; mtime?: number } }).stat
+      );
+    }
+  };
 
   /** Starts or stops listening for saved files, as it is set now. */
   toggleSyncOnSaveIfSet() {
+    if ((this.settings.syncOnSaveAfterMilliseconds ?? -1) <= 0) {
+      this.syncOnSave.cancel();
+    }
     this.app.workspace.onLayoutReady(() => {
+      if (this.unloaded) {
+        return;
+      }
       const { vault } = this.app;
       // first: it must not listen twice
       this.syncEvent?.off("SYNC_DONE", this._syncOnSaveEvent1);
-      vault.off("modify", this._syncOnSaveEvent2);
-      vault.off("create", this._syncOnSaveEvent2);
-      vault.off("delete", this._syncOnSaveEvent2);
-      vault.off("rename", this._syncOnSaveEvent2);
+      vault.off("modify", this._onVaultModify);
+      vault.off("create", this._onVaultCreate);
+      vault.off("delete", this._onVaultDelete);
+      vault.off("rename", this._onVaultRename);
       if ((this.settings.syncOnSaveAfterMilliseconds ?? -1) <= 0) {
+        this.syncOnSave.cancel();
         return;
       }
       // listen to sync done
-      this.registerEvent(
-        this.syncEvent?.on("SYNC_DONE", this._syncOnSaveEvent1)!
-      );
-      // listen to current file save changes
-      this.registerEvent(vault.on("modify", this._syncOnSaveEvent2));
-      this.registerEvent(vault.on("create", this._syncOnSaveEvent2));
-      this.registerEvent(vault.on("delete", this._syncOnSaveEvent2));
-      this.registerEvent(vault.on("rename", this._syncOnSaveEvent2));
+      if (this.syncEvent !== undefined) {
+        this.registerEvent(
+          this.syncEvent.on("SYNC_DONE", this._syncOnSaveEvent1)
+        );
+      }
+      // listen to any vault file change
+      this.registerEvent(vault.on("modify", this._onVaultModify));
+      this.registerEvent(vault.on("create", this._onVaultCreate));
+      this.registerEvent(vault.on("delete", this._onVaultDelete));
+      this.registerEvent(vault.on("rename", this._onVaultRename));
     });
   }
 
