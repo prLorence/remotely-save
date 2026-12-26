@@ -2,6 +2,16 @@ import isEqual from "lodash/isEqual";
 import { nanoid } from "nanoid";
 import type { Entity } from "./baseTypes";
 
+const TEST_FOLDER = "rs-test-folder-";
+const TEST_FILE = "rs-test-file-";
+
+/**
+ * A folder or file of the connectivity check, which stays in the bucket when the check fails
+ * half-way. Its name is not encrypted, so no encrypted name can look like it.
+ */
+export const isConnectionTestKey = (key: string) =>
+  /^rs-test-folder-[\w-]{21}\/(rs-test-file-[\w-]{21})?$/.test(key);
+
 export abstract class FakeFs {
   abstract kind: string;
   abstract walk(): Promise<Entity[]>;
@@ -21,12 +31,12 @@ export abstract class FakeFs {
   async checkConnectCommonOps(callbackFunc?: any) {
     try {
       console.info(`check connect: create folder`);
-      const folderName = `rs-test-folder-${nanoid()}/`;
+      const folderName = `${TEST_FOLDER}${nanoid()}/`;
       await this.mkdir(folderName);
       // await delay(3000);
 
       console.info(`check connect: upload file`);
-      const filename = `${folderName}rs-test-file-${nanoid()}`;
+      const filename = `${folderName}${TEST_FILE}${nanoid()}`;
       const ctime = Date.now();
       const mtime1 = Date.now();
       const content1 = new ArrayBuffer(100);
