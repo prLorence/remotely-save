@@ -1293,3 +1293,44 @@ describe("Engine impl: a sync that the user can follow and stop (A19)", () => {
     assert.notEqual((await sync(B)).status, "rejected_already_running");
   });
 });
+
+describe("Engine impl: S5.3 and files that the plan skips", () => {
+  const faults = {
+    "the equality check failed": (remote: MemRemote) => {
+      remote.failOps.add("head:a.md");
+    },
+    "the bucket changed after the listing": (remote: MemRemote) => {
+      const head = remote.head.bind(remote);
+      remote.head = async (key) => {
+        if (key === "a.md") {
+          remote.put("a.md", "from a third device");
+        }
+        return head(key);
+      };
+    },
+  };
+  for (const [name, inject] of Object.entries(faults)) {
+    it(`no deletion when ${name}`, async () => {
+      const clock = new FakeClock();
+      const remote = new MemRemote(clock);
+      const A = makeDevice(clock, remote);
+      const B = makeDevice(clock, remote);
+      A.local.put("a.md", "alpha");
+      A.local.put("old.md", "moved into a.md");
+      await sync(A);
+      await sync(B);
+      // A moves the text of old.md into a.md; B has edited a.md as well
+      clock.advance(5000);
+      A.local.put("a.md", "alpha and moved into a.md");
+      A.local.files.delete("old.md");
+      await sync(A);
+      clock.advance(5000);
+      B.local.put("a.md", "alpha from B");
+      inject(remote);
+
+      const r = await sync(B);
+      assert.equal(r.countsByAction.delete_local, undefined);
+      assert.equal(B.local.text("old.md"), "moved into a.md");
+    });
+  }
+});
