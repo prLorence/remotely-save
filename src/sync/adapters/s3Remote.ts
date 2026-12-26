@@ -545,11 +545,18 @@ export class S3RemoteStore implements RemoteStore {
       let name: string | undefined;
       try {
         name = await this.cipher._decryptName(raw);
+        // A3: a name that unpads but is not valid UTF-8 (decoded with U+FFFD) is a wrong key
+        // too. A file name that itself holds U+FFFD encrypts back to what is stored.
+        if (
+          name.includes("\uFFFD") &&
+          (await this.cipher._encryptName(name)) !== raw
+        ) {
+          name = undefined;
+        }
       } catch (e) {
         name = undefined;
       }
-      // A3: a name that unpads but is not valid UTF-8 (decoded with U+FFFD) is a wrong key too.
-      if (name === undefined || name.includes("\uFFFD")) {
+      if (name === undefined) {
         if (raw.endsWith("/")) {
           plain[i] = raw; // best effort for folder markers
           return;
