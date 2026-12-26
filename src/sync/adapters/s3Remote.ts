@@ -24,6 +24,7 @@ import {
 import { add, decryptedSize } from "@fyears/rclone-crypt";
 import * as mime from "mime-types";
 import { DEFAULT_CONTENT_TYPE, type S3Config } from "../../baseTypes";
+import { isConnectionTestKey } from "../../fsAll";
 import { isSpecialFolderNameToSkip } from "../../misc";
 import {
   fallbackToken,
@@ -516,6 +517,9 @@ export class S3RemoteStore implements RemoteStore {
       const raw = o.Key.slice(this.prefix.length);
       if (raw === "") {
         continue; // the prefix itself, created by some tools as a folder marker
+      }
+      if (isConnectionTestKey(raw)) {
+        continue; // left over by a failed connectivity check, never a vault file
       }
       if (o.Key === this.markerObjectKey) {
         // A3: with an empty prefix the marker is listed; it is never a vault file.
