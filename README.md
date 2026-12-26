@@ -7,6 +7,11 @@ free, with no accounts and no paid features.
 **This is NOT the [official sync service](https://obsidian.md/sync) provided by Obsidian.**
 **Always back up your vault before using this plugin.**
 
+This is prLorence's version of
+[takenagain/remotely-save](https://github.com/takenagain/remotely-save), which did the work described
+below: the S3-only plugin and its sync engine. It adds the "pull now" command and several fixes. See
+the [releases](https://github.com/prLorence/remotely-save/releases) for what changed.
+
 ## A different project, not a continuation
 
 This repository started as a copy of
@@ -57,9 +62,10 @@ Both plugins have the id `remotely-save`, so a vault can only have one of them i
 You need Obsidian 1.11.4 or newer, on every device.
 
 - **With [BRAT](https://github.com/TfTHacker/obsidian42-brat)**: add the beta plugin
-  `takenagain/remotely-save`.
+  `prLorence/remotely-save`. If `takenagain/remotely-save` is in BRAT's list, remove it there first:
+  both use the same plugin folder. Your settings stay.
 - **By hand**: download `main.js`, `manifest.json` and `styles.css` from the
-  [latest release](https://github.com/takenagain/remotely-save/releases/latest) into
+  [latest release](https://github.com/prLorence/remotely-save/releases/latest) into
   `.obsidian/plugins/remotely-save/` in your vault, then enable the plugin.
 
 **Coming from upstream?** Do a last sync on every device with the old version first. A bucket that
@@ -154,6 +160,9 @@ which ones.
 - **Large uploads from mobile.** Downloads of any size come in parts (with Obsidian 1.12.3 or
   newer), but a file is held in memory as a whole while it is uploaded. Set "Skip large files" on
   phones and tablets if you add files of a hundred megabytes or more there.
+- **Copied vault folders.** A copy of a vault folder on the same computer shares the sync history of
+  the original, so syncing the copy can delete newer notes from the bucket. Before you open a copy in
+  Obsidian, delete the file `device-id` in its `.obsidian/plugins/remotely-save/` folder.
 
 ## License
 

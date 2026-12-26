@@ -1,10 +1,10 @@
 {
   "id": "remotely-save",
   "name": "Remotely Save",
-  "version": "0.7.6",
+  "version": "0.8.0",
   "minAppVersion": "1.11.4",
   "description": "Sync your vault with S3-compatible storage (encrypted, bidirectional, pull or push). Personal S3-only fork of Remotely Save with its own sync engine; no accounts, no paid features.",
-  "author": "takenagain (fork of Remotely Save by fyears)",
-  "authorUrl": "https://github.com/takenagain/remotely-save",
+  "author": "prLorence (fork of takenagain/remotely-save, from Remotely Save by fyears)",
+  "authorUrl": "https://github.com/prLorence/remotely-save",
   "isDesktopOnly": false
 }
