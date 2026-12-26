@@ -270,7 +270,9 @@ export const applySkipRules: ApplySkipRulesFn = (input) => {
       reasons.set(e.key, "local_stat_invalid");
     } else if (duplicates.has(e.key)) {
       reasons.set(e.key, "duplicate_remote_key");
-    } else {
+    } else if (e.local !== undefined || e.remote !== undefined) {
+      // A record of a file that is gone from both sides takes part in no collision: it would
+      // stay, and block the other name for good. It is planned as B10 and removed.
       survivingFiles.push(e);
     }
   }

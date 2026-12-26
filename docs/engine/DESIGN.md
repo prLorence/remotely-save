@@ -360,13 +360,16 @@ and base keys. The first matching rule gives the reason. Let `segs = key.split("
 | 11 | `too_large` | `skipSizeLargerThan > 0` and `max(local.size, remote.plainSize ?? remote.storedSize) > skipSizeLargerThan` over the present sides | pruned |
 | 12 | `local_stat_invalid` | local mtime and ctime both 0 or missing | kept |
 | 13 | `duplicate_remote_key` | two remote objects decrypt to this key | kept |
-| 14 | `case_conflict` | another surviving key (in any source) has the same `key.normalize("NFC").toLowerCase()` and a different exact string. All keys of the group are skipped | kept |
+| 14 | `case_conflict` | another surviving key (present locally or remotely) has the same `key.normalize("NFC").toLowerCase()` and a different exact string. All keys of the group are skipped | kept |
 | 15 | `type_conflict` | a surviving file key `K` while a surviving key or local folder starts with `K + "/"`. `K` and every key under `K/` are skipped | kept |
 
 Rules 1 to 11 depend only on the key, settings and sizes. Rules 13 to 15 depend on the whole
 listing. "Pruned" means a real run removes the base record before executing (K7). That only
 removes deletion evidence, so it is safe. Collision skips keep the record, so that a manual fix
 (for example renaming one side) propagates correctly.
+
+A key that only the history holds (the file is gone from both sides) takes no part in rules 14 and
+15: it is planned as B10, and its record is removed.
 
 An `ignorePaths` line that does not compile with `new RegExp(line)` aborts the run with
 `config_invalid` (K4). Empty lines are ignored. Remote raw object names that `FakeFsEncrypt`

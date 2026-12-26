@@ -509,7 +509,7 @@ describe("sync/skip: listing-wide rules (T-SK-11 to T-SK-14)", () => {
   it("T-SK-11 case groups: all members skipped, base kept", () => {
     const out = run({
       local: ["a.md", "Notes/b.md"],
-      remote: ["A.md", "Notes/c.md", "x.md"],
+      remote: ["A.md", "Notes/B.md", "Notes/c.md", "x.md"],
       base: ["Notes/B.md", "x.md"],
     });
     for (const k of ["a.md", "A.md", "Notes/b.md", "Notes/B.md"]) {

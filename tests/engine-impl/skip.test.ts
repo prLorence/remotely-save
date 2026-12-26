@@ -1,4 +1,5 @@
 import { strict as assert } from "assert";
+import { runSync } from "../../src/sync/engine";
 import {
   canonicalIdentity,
   identityHashInput,
@@ -10,7 +11,25 @@ import type {
   LocalListing,
   RemoteListing,
   SkipRuleInput,
+  SyncMode,
 } from "../../src/sync/types";
+import {
+  LossTracker,
+  NodeHasher,
+  Recorder,
+  RemoteBucket,
+  FakeClock as SyncClock,
+  MemHistory as SyncMemHistory,
+  MemLocal as SyncMemLocal,
+  MemRemote as SyncMemRemote,
+} from "../sync/fakes";
+import {
+  ctx,
+  defaultSettings,
+  FakeClock,
+  MemRemote,
+  makeDevice,
+} from "./fakes";
 
 const emptyRemote = (): RemoteListing => ({
   files: [],
@@ -273,5 +292,394 @@ describe("Engine impl: identity", () => {
   });
   it("throws for a password with an unknown method", () => {
     assert.throws(() => id({ password: "x", encryptionMethod: "unknown" }));
+  });
+});
+
+describe("Engine impl: a record of a file gone from both sides", () => {
+  const sync = (
+    d: ReturnType<typeof makeDevice>,
+    mode: SyncMode = "bidirectional"
+  ) =>
+    runSync(d.ports, defaultSettings({ syncDirection: mode }), ctx(), {
+      dryRun: false,
+    });
+
+  const makeSyncDevice = (opts: {
+    bucket: RemoteBucket;
+    clock: SyncClock;
+    vaultId: string;
+    caseInsensitive?: boolean;
+    normalize?: "none" | "NFC" | "NFD";
+  }) => {
+    const local = new SyncMemLocal({
+      name: opts.vaultId,
+      clock: opts.clock,
+      caseInsensitive: opts.caseInsensitive,
+      normalize: opts.normalize,
+    });
+    const remote = new SyncMemRemote(
+      opts.bucket,
+      new Recorder(),
+      new LossTracker(),
+      { name: opts.vaultId }
+    );
+    const history = new SyncMemHistory({ name: opts.vaultId });
+    return {
+      local,
+      remote,
+      history,
+      ports: {
+        local,
+        remote,
+        history,
+        clock: opts.clock,
+        hasher: new NodeHasher(),
+      },
+      run: (mode: SyncMode = "bidirectional") =>
+        runSync(
+          {
+            local,
+            remote,
+            history,
+            clock: opts.clock,
+            hasher: new NodeHasher(),
+          },
+          defaultSettings({ syncDirection: mode }),
+          ctx({ vaultId: opts.vaultId }),
+          { dryRun: false }
+        ),
+    };
+  };
+
+  it("does not block a file whose name differs in case, on a device that lags behind", async () => {
+    const clock = new FakeClock();
+    const remote = new MemRemote(clock);
+    const A = makeDevice(clock, remote);
+    const B = makeDevice(clock, remote);
+    A.local.put("Note.md", "text");
+    A.local.put("other.md", "other");
+    await sync(A);
+    await sync(B);
+    // the documented way to change the case: a different name, sync, rename again
+    for (const [from, to] of [
+      ["Note.md", "tmp.md"],
+      ["tmp.md", "note.md"],
+    ]) {
+      clock.advance(5000);
+      A.local.files.set(to, A.local.files.get(from)!);
+      A.local.files.delete(from);
+      await sync(A);
+    }
+    // B was not there in between; its user moves the old spelling out of the way
+    B.local.files.delete("Note.md");
+
+    const r = await sync(B);
+    assert.equal(r.countsBySkipReason.case_conflict, undefined);
+    assert.equal(B.local.text("note.md"), "text");
+    assert.deepEqual(
+      (await B.history.loadBase("v1")).map((x) => x.key).sort(),
+      ["note.md", "other.md"]
+    );
+  });
+
+  it("still blocks when the lagging device still has the old spelling on a case-insensitive FS", async () => {
+    const clock = new SyncClock();
+    const bucket = new RemoteBucket(clock);
+    const A = makeSyncDevice({ bucket, clock, vaultId: "A" });
+    const B = makeSyncDevice({
+      bucket,
+      clock,
+      vaultId: "B",
+      caseInsensitive: true,
+    });
+    A.local.put("Note.md", "old");
+    A.local.put("other.md", "other");
+    await A.run();
+    await B.run();
+    A.local.rename("Note.md", "tmp.md", clock.advance(5000));
+    await A.run();
+    A.local.rename("tmp.md", "note.md", clock.advance(5000));
+    await A.run();
+
+    // B still has Note.md locally: collision MUST stay active
+    const r = await B.run();
+    assert.equal(r.countsBySkipReason.case_conflict, 2);
+    assert.equal(B.local.content("Note.md"), "old");
+    assert.deepEqual(B.local.liveKeys(), ["Note.md", "other.md"]);
+  });
+
+  it("unblocks NFC/NFD after the old spelling is gone from both sides, and keeps blocking while live", async () => {
+    const nfc = "caf\u00e9.md";
+    const nfd = "cafe\u0301.md";
+    const clock = new SyncClock();
+    const bucket = new RemoteBucket(clock);
+    const A = makeSyncDevice({ bucket, clock, vaultId: "A" });
+    const B = makeSyncDevice({ bucket, clock, vaultId: "B" });
+    A.local.put(nfc, "espresso");
+    A.local.put("other.md", "other");
+    await A.run();
+    await B.run();
+    A.local.rename(nfc, "tmp.md", clock.advance(5000));
+    await A.run();
+    A.local.rename("tmp.md", nfd, clock.advance(5000));
+    await A.run();
+
+    // While B still has NFC, collision protects both.
+    const blocked = await B.run();
+    assert.equal(blocked.countsBySkipReason.case_conflict, 2);
+    assert.equal(B.local.content(nfc), "espresso");
+
+    // Once B removes NFC, NFD syncs cleanly and old NFC base is pruned.
+    B.local.remove(nfc);
+    const ok = await B.run();
+    assert.equal(ok.countsBySkipReason.case_conflict, undefined);
+    assert.equal(B.local.content(nfd), "espresso");
+    assert.deepEqual((await B.history.loadBase("B")).map((x) => x.key).sort(), [
+      nfd,
+      "other.md",
+    ]);
+  });
+
+  it("does not block a folder that took the name of a deleted file, nor a file that took a deleted folder's name", async () => {
+    const clock = new FakeClock();
+    const remote = new MemRemote(clock);
+    const A = makeDevice(clock, remote);
+    const B = makeDevice(clock, remote);
+    A.local.put("x", "file");
+    A.local.put("other.md", "other");
+    await sync(A);
+    await sync(B);
+    A.local.files.delete("x");
+    await sync(A);
+    clock.advance(5000);
+    A.local.put("x/y.md", "inside");
+    await sync(A);
+    B.local.files.delete("x");
+
+    const r = await sync(B);
+    assert.equal(r.countsBySkipReason.type_conflict, undefined);
+    assert.equal(B.local.text("x/y.md"), "inside");
+
+    // Reverse: base-only x/y.md must not block file x, unless local empty folder x/ still exists.
+    const withEmptyFolder = applySkipRules(
+      input({
+        remote: { ...emptyRemote(), files: [rf("x")] },
+        local: { files: [], folders: ["x/"] },
+        base: [br("x/y.md")],
+      })
+    );
+    assert.equal(
+      withEmptyFolder.skipped.find((s) => s.key === "x")?.reason,
+      "type_conflict"
+    );
+
+    const noFolder = applySkipRules(
+      input({
+        remote: { ...emptyRemote(), files: [rf("x")] },
+        base: [br("x/y.md")],
+      })
+    );
+    assert.deepEqual(noFolder.skipped, []);
+    assert.deepEqual(
+      noFolder.remote.map((f) => f.key),
+      ["x"]
+    );
+    assert.deepEqual(
+      noFolder.base.map((b) => b.key),
+      ["x/y.md"]
+    );
+  });
+
+  it("never overwrites or deletes a live file when local listing briefly misses it (case-insensitive FS)", async () => {
+    const clock = new SyncClock();
+    const bucket = new RemoteBucket(clock);
+    const dev = makeSyncDevice({
+      bucket,
+      clock,
+      vaultId: "ci",
+      caseInsensitive: true,
+    });
+    dev.local.put("Note.md", "original");
+    dev.local.put("other.md", "other");
+    await dev.run();
+    // Remote replaces Note.md with lowercase note.md (different content).
+    bucket.externalDelete("Note.md");
+    bucket.externalWrite("note.md", "remote-new");
+    // Local listing briefly hides Note.md even though it is still on disk.
+    dev.local.hideFromList(["Note.md"]);
+
+    const r1 = await dev.run();
+    // On a case-insensitive FS, stat("note.md") sees Note.md and refuses download_create.
+    assert.equal(r1.countsBySkipReason.local_changed_during_sync, 1);
+    assert.equal(dev.local.content("Note.md"), "original");
+    assert.equal(dev.local.trashBin.length, 0);
+    assert.equal(bucket.content("note.md"), "remote-new");
+
+    // Next run, listing recovers: both spellings are live, so case_conflict protects both.
+    dev.local.hiddenFromList.clear();
+    const r2 = await dev.run();
+    assert.equal(r2.countsBySkipReason.case_conflict, 2);
+    assert.equal(dev.local.content("Note.md"), "original");
+    assert.equal(bucket.content("note.md"), "remote-new");
+  });
+
+  it("never overwrites or deletes a live file when local listing briefly misses it (normalising NFD FS)", async () => {
+    const nfc = "caf\u00e9.md";
+    const nfd = "cafe\u0301.md";
+    const clock = new SyncClock();
+    const bucket = new RemoteBucket(clock);
+    const dev = makeSyncDevice({
+      bucket,
+      clock,
+      vaultId: "nfd",
+      normalize: "NFD",
+    });
+    dev.local.put(nfd, "original");
+    dev.local.put("other.md", "other");
+    await dev.run();
+    bucket.externalDelete(nfd);
+    bucket.externalWrite(nfc, "remote-new");
+    dev.local.hideFromList([nfd]);
+
+    const r1 = await dev.run();
+    assert.equal(r1.countsBySkipReason.local_changed_during_sync, 1);
+    assert.equal(dev.local.content(nfd), "original");
+    assert.equal(dev.local.trashBin.length, 0);
+
+    dev.local.hiddenFromList.clear();
+    const r2 = await dev.run();
+    assert.equal(r2.countsBySkipReason.case_conflict, 2);
+    assert.equal(dev.local.content(nfd), "original");
+    assert.equal(bucket.content(nfc), "remote-new");
+  });
+
+  it("never overwrites or deletes a live file when remote listing briefly misses it", async () => {
+    const clock = new SyncClock();
+    const bucket = new RemoteBucket(clock);
+    const dev = makeSyncDevice({ bucket, clock, vaultId: "rm" });
+    dev.local.put("Note.md", "original");
+    dev.local.put("other.md", "other");
+    await dev.run();
+    // User replaces Note.md with note.md locally while remote listing briefly misses Note.md.
+    dev.local.rename("Note.md", "note.md", clock.advance(5000));
+    dev.local.put("note.md", "local-new", clock.now());
+    const origList = dev.remote.list.bind(dev.remote);
+    dev.remote.list = async (s) => {
+      const l = await origList(s);
+      return { ...l, files: l.files.filter((f) => f.key !== "Note.md") };
+    };
+
+    await dev.run();
+    // S3 is case-sensitive: remote Note.md is untouched.
+    assert.equal(bucket.content("Note.md"), "original");
+    assert.equal(bucket.content("note.md"), "local-new");
+
+    // Next run sees both spellings on remote: case_conflict protects both.
+    dev.remote.list = origList;
+    const r2 = await dev.run();
+    assert.equal(r2.countsBySkipReason.case_conflict, 2);
+    assert.equal(bucket.content("Note.md"), "original");
+    assert.equal(bucket.content("note.md"), "local-new");
+  });
+
+  it("never overwrites a live file when local listing briefly misses a file that conflicts with a remote folder", async () => {
+    const clock = new SyncClock();
+    const bucket = new RemoteBucket(clock);
+    const dev = makeSyncDevice({ bucket, clock, vaultId: "tf" });
+    dev.local.put("x", "original");
+    dev.local.put("other.md", "other");
+    await dev.run();
+    bucket.externalDelete("x");
+    bucket.externalWrite("x/y.md", "inside");
+    dev.local.hideFromList(["x"]);
+
+    await dev.run();
+    // SyncMemLocal allows "x" and "x/y.md" side by side (real filesystems reject ENOTDIR),
+    // so assert the live file "x" is neither overwritten nor deleted either way.
+    assert.equal(dev.local.content("x"), "original");
+    assert.equal(dev.local.trashBin.length, 0);
+
+    dev.local.hiddenFromList.clear();
+    const r2 = await dev.run();
+    assert.equal(r2.countsBySkipReason.type_conflict, 2);
+    assert.equal(dev.local.content("x"), "original");
+
+    // Reverse: local folder x/ with hidden x/y.md vs remote file x.
+    // SyncMemLocal.write refuses to overwrite the folder.
+    const clock2 = new SyncClock();
+    const bucket2 = new RemoteBucket(clock2);
+    const dev2 = makeSyncDevice({
+      bucket: bucket2,
+      clock: clock2,
+      vaultId: "tf2",
+    });
+    dev2.local.put("x/y.md", "inside");
+    dev2.local.put("other.md", "other");
+    await dev2.run();
+    bucket2.externalDelete("x/y.md");
+    bucket2.externalWrite("x", "remote-file");
+    dev2.local.hideFromList(["x/y.md"]);
+    const r3 = await dev2.run();
+    // Folder x/ is still in local.folders, so rule 15 still catches type_conflict.
+    assert.equal(r3.countsBySkipReason.type_conflict, 1);
+    assert.equal(dev2.local.content("x/y.md"), "inside");
+    assert.equal(dev2.local.content("x"), undefined);
+  });
+
+  it("works in all three modes and incomplete first-sync mode without deleting live files", async () => {
+    for (const mode of ["bidirectional", "pull", "push"] as SyncMode[]) {
+      const clock = new FakeClock();
+      const remote = new MemRemote(clock);
+      const A = makeDevice(clock, remote);
+      const B = makeDevice(clock, remote);
+      A.local.put("Note.md", "text");
+      A.local.put("other.md", "other");
+      await sync(A);
+      await sync(B);
+      // Force incomplete first-sync state (meta exists with same hash, no firstSyncCompletedAtMs).
+      const meta = (await B.history.loadMeta("v1"))!;
+      delete meta.firstSyncCompletedAtMs;
+      await B.history.saveMeta(meta);
+
+      A.local.files.delete("Note.md");
+      await sync(A);
+      clock.advance(5000);
+      A.local.put("note.md", "text");
+      await sync(A);
+      B.local.files.delete("Note.md");
+
+      const r = await sync(B, mode);
+      assert.equal(r.countsBySkipReason.case_conflict, undefined, mode);
+      assert.equal(r.countsByAction.delete_local, undefined, mode);
+      assert.equal(r.countsByAction.delete_remote, undefined, mode);
+      assert.equal(r.countsByAction.prune_base, 1, mode);
+      if (mode === "push") {
+        assert.equal(B.local.text("note.md"), undefined, mode);
+        assert.equal(remote.text("note.md"), "text", mode);
+      } else {
+        assert.equal(B.local.text("note.md"), "text", mode);
+      }
+    }
+  });
+
+  it("leaves two live spellings skipped", () => {
+    const out = applySkipRules(
+      input({
+        local: { files: [lf("note.md")], folders: [] },
+        remote: { ...emptyRemote(), files: [rf("NOTE.md")] },
+        base: [br("Note.md")],
+      })
+    );
+    assert.deepEqual(
+      out.skipped.map((s) => [s.key, s.reason]),
+      [
+        ["NOTE.md", "case_conflict"],
+        ["note.md", "case_conflict"],
+      ]
+    );
+    assert.deepEqual(
+      out.base.map((b) => b.key),
+      ["Note.md"]
+    );
   });
 });
