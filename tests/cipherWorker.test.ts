@@ -123,6 +123,12 @@ describe("Cipher worker", () => {
       "notes/déjà vu/notes/déjà vu/c.md",
       "notes/",
       "/odd//name",
+      "\uFEFFnote.md",
+      "\uFEFF\uFEFFnote.md",
+      "\uFEFF",
+      "\uFEFFdir/\uFEFFsub/\uFEFFnote.md",
+      "a\uFEFFb.md",
+      "\uFEFFcaf\uFFFD.md",
     ]) {
       const stored = await plain.encryptFileName(name);
       assert.equal(await c.encryptName(name), stored);

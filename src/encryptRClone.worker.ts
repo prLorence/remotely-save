@@ -7,9 +7,22 @@ const cipher = new Cipher("base64");
 /** Stored folder paths and their plain ones: most names share their folder with others. */
 const folders = new Map<string, string>();
 
+/**
+ * rclone-crypt decodes each segment with TextDecoder defaults (ignoreBOM: false), which strips
+ * a leading U+FEFF. Re-encrypting catches that case and restores the exact original name.
+ */
+const decryptSegment = async (raw: string): Promise<string> => {
+  const plain = await cipher.decryptSegment(raw);
+  if (raw === "" || (await cipher.encryptSegment(plain)) === raw) {
+    return plain;
+  }
+  const withBom = `\uFEFF${plain}`;
+  return (await cipher.encryptSegment(withBom)) === raw ? withBom : plain;
+};
+
 const decryptName = async (name: string): Promise<string> => {
   const slash = name.lastIndexOf("/");
-  const last = await cipher.decryptFileName(name.slice(slash + 1));
+  const last = await decryptSegment(name.slice(slash + 1));
   if (slash < 0) {
     return last;
   }
