@@ -548,8 +548,14 @@ export const executePlan = async (
   await runGroup("G2", bytes);
 
   // G3 and G4 only after fully successful earlier groups (S5.3). A G0 failure is a history
-  // failure: deletions wait as well.
-  const clean = res.failures.length === 0 && res.runtimeSkips.length === 0;
+  // failure: deletions wait as well. So do they for a file that both sides have changed and
+  // that the plan skips, because the check failed or the bucket changed since the listing.
+  const clean =
+    res.failures.length === 0 &&
+    res.runtimeSkips.length === 0 &&
+    !plan.items.some(
+      (x) => x.action === "skip" && (x.row === "N3" || x.row === "B4")
+    );
   if (clean && !shouldStop()) {
     await runGroup("G3", undefined);
     await runGroup("G4", undefined);
