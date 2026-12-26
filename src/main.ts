@@ -75,6 +75,7 @@ import type {
   GuardEvaluation,
   MissingEvaluation,
   PlanAction,
+  SyncMode,
   SyncPlan,
   SyncResult,
 } from "./sync/types";
@@ -214,6 +215,8 @@ export default class RemotelySavePlugin extends Plugin {
       /** The changes and missing files that a dialog showed and the user approved. */
       approvedChanges?: number;
       approvedMissing?: ApprovedMissing;
+      /** The mode of this run only, instead of the saved one. */
+      mode?: SyncMode;
     } = {}
   ) {
     const t = (x: TransItemType, vars?: any) => this.i18n.t(x, vars);
@@ -272,6 +275,10 @@ export default class RemotelySavePlugin extends Plugin {
         syncHiddenFolders: toEngineSettings(this.settings).syncHiddenFolders,
         mobile: Platform.isMobileApp,
       });
+      const engineSettings = toEngineSettings(this.settings);
+      if (opts.mode !== undefined) {
+        engineSettings.syncDirection = opts.mode;
+      }
       result = await runSync(
         {
           local,
@@ -280,7 +287,7 @@ export default class RemotelySavePlugin extends Plugin {
           clock: { now: () => Date.now() },
           hasher: webHasher,
         },
-        toEngineSettings(this.settings),
+        engineSettings,
         {
           vaultId: await this.getSyncVaultId(),
           configDir,
@@ -365,7 +372,7 @@ export default class RemotelySavePlugin extends Plugin {
         console.error(e);
       }
     }
-    await this.reportSyncResult(triggerSource, result, notice);
+    await this.reportSyncResult(triggerSource, result, notice, opts.mode);
     this.syncEvent?.trigger("SYNC_DONE");
   }
 
@@ -477,7 +484,9 @@ export default class RemotelySavePlugin extends Plugin {
   async reportSyncResult(
     s: SyncTriggerSourceType,
     result: SyncResult | undefined,
-    notice: (msg: string, timeout?: number) => void
+    notice: (msg: string, timeout?: number) => void,
+    /** The mode that was asked for one run; a re-run keeps it. */
+    mode?: SyncMode
   ) {
     const t = (x: TransItemType, vars?: any) => this.i18n.t(x, vars);
     const pluginName = this.manifest.name;
@@ -577,7 +586,7 @@ export default class RemotelySavePlugin extends Plugin {
           s === "manual" &&
           result.guard !== undefined
         ) {
-          new GuardOverrideModal(this.app, this, result.guard).open();
+          new GuardOverrideModal(this.app, this, result.guard, mode).open();
         } else if (
           (result.abortReason === "local_mostly_missing_with_history" ||
             result.abortReason === "remote_mostly_missing_with_history") &&
@@ -585,7 +594,13 @@ export default class RemotelySavePlugin extends Plugin {
           result.missing !== undefined &&
           plan !== undefined
         ) {
-          new MissingFilesModal(this.app, this, result.missing, plan).open();
+          new MissingFilesModal(
+            this.app,
+            this,
+            result.missing,
+            plan,
+            mode
+          ).open();
         } else {
           const msg = t("syncrun_aborted", {
             pluginName,
@@ -737,6 +752,15 @@ export default class RemotelySavePlugin extends Plugin {
       icon: iconNameSyncWait,
       callback: async () => {
         this.syncRun("manual");
+      },
+    });
+
+    this.addCommand({
+      id: "pull-now",
+      name: t("command_pullnow"),
+      icon: iconNameSyncWait,
+      callback: async () => {
+        this.syncRun("manual", { mode: "pull" });
       },
     });
 
@@ -1287,7 +1311,8 @@ class MissingFilesModal extends Modal {
     app: App,
     readonly plugin: RemotelySavePlugin,
     readonly missing: MissingEvaluation,
-    readonly plan: SyncPlan
+    readonly plan: SyncPlan,
+    readonly mode?: SyncMode
   ) {
     super(app);
   }
@@ -1341,6 +1366,7 @@ class MissingFilesModal extends Modal {
           this.plugin.syncRun("manual", {
             approvedChanges: this.plan.guard.m,
             approvedMissing: approvalOf(missing),
+            mode: this.mode,
           });
         });
       })
@@ -1360,7 +1386,8 @@ class GuardOverrideModal extends Modal {
   constructor(
     app: App,
     readonly plugin: RemotelySavePlugin,
-    readonly guard: GuardEvaluation
+    readonly guard: GuardEvaluation,
+    readonly mode?: SyncMode
   ) {
     super(app);
   }
@@ -1383,7 +1410,10 @@ class GuardOverrideModal extends Modal {
         button.setWarning();
         button.onClick(() => {
           this.close();
-          this.plugin.syncRun("manual", { approvedChanges: this.guard.m });
+          this.plugin.syncRun("manual", {
+            approvedChanges: this.guard.m,
+            mode: this.mode,
+          });
         });
       })
       .addButton((button) => {

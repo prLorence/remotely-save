@@ -98,6 +98,11 @@ which ones.
 
 - **Modes**: bidirectional, pull (bucket to device) and push (device to bucket). Pull and push
   never delete anything.
+- **Pull now**: the command "pull now" runs one manual sync in pull mode, whatever mode you have
+  saved. The saved mode stays as it is, and later syncs use it again. A sync that you approve from
+  one of its dialogs is a pull too. A file that you deleted on this device is not deleted from the
+  bucket: after "pull now", the bucket still has it, and the next bidirectional sync downloads it
+  again. To delete it everywhere, run a bidirectional sync before "pull now".
 - **History per device and per remote**: each device remembers, for each file, what it last
   synced with this exact bucket, prefix and encryption. Changing any of these, or resetting the
   sync history, makes the next sync a *first sync*. A new S3 key does not.

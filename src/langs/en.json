@@ -5,6 +5,7 @@
   "goback": "Go Back",
   "syncrun_syncingribbon": "{{pluginName}}: syncing from {{triggerSource}}",
   "command_startsync": "start sync",
+  "command_pullnow": "pull now",
   "command_drynrun": "start sync (dry run only)",
   "command_exportsyncplans_1_only_change": "export sync plans (latest 1) (change part)",
   "command_exportsyncplans_1": "export sync plans (latest 1)",
