@@ -165,6 +165,8 @@ export default class RemotelySavePlugin extends Plugin {
   /** Secrets the load could not move to the keychain, until reported. */
   private secretMigrationFailures: SecretMigrationFailure[] = [];
   private syncVaultId?: string;
+  /** When the last successful sync started. What was saved after that may not be in it. */
+  private lastOkSyncStartedMs?: number;
 
   get isSyncing() {
     return this.running !== undefined;
@@ -485,6 +487,7 @@ export default class RemotelySavePlugin extends Plugin {
     if (result?.status !== "dry_run" && !stoppedByUser) {
       if (result?.status === "ok") {
         const ts = Date.now();
+        this.lastOkSyncStartedMs = ts - result.durationMs;
         await upsertLastSuccessSyncTimeByVault(this.db, this.vaultRandomID, ts);
         this.updateLastSyncMsg(ts, null);
       } else if (result?.status !== "rejected_already_running") {
@@ -1033,10 +1036,11 @@ export default class RemotelySavePlugin extends Plugin {
       if (
         caller === "SYNC" ||
         (caller === "FILE_CHANGES" &&
-          lastModified > (lastSuccessSyncMillis ?? 1))
+          lastModified >
+            (this.lastOkSyncStartedMs ?? lastSuccessSyncMillis ?? 1))
       ) {
         console.debug(
-          `so lastModified > lastSuccessSyncMillis or it's called while syncing before`
+          `so modified since the last sync, or it's called while syncing before`
         );
         console.debug(
           `caller=${caller}, isSyncing=${this.isSyncing}, hasPendingSyncOnSave=${this.hasPendingSyncOnSave}`
